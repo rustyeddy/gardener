@@ -30,8 +30,11 @@ client.on('reconnect', () => {
     console.log('Reconnecting...');
 })
 
+// The station's topic prefix, resolved once the page has loaded.
+let prefix = '';
+
 client.on('connect', async () => {
-    const prefix = await topicPrefix();
+    prefix = await topicPrefix();
     for (const device of ['env', 'soil', 'pump']) {
         client.subscribe(`${prefix}/devices/${device}/state`, (err) => {
             if (err) { console.log("subscribe error: ", err); }
@@ -42,7 +45,9 @@ client.on('connect', async () => {
 client.on('message', (topic, message) => {
     console.log(topic, " => ", message.toString());
 
-    const deviceName = topic.split('/')[2];
+    // Topics are <prefix>/devices/<name>/state; the device name is the
+    // part right after this station's prefix.
+    const deviceName = topic.slice(prefix.length + 1).split('/')[1];
 
     switch (deviceName) {
     case "env": {

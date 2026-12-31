@@ -1,7 +1,10 @@
 // Shows every station publishing under the gardener root topic, using
 // wildcards so stations can come and go without the page changing.
 
-const root = await fetch('/api/info').then((r) => r.json()).then((info) => info.root);
+const info = await fetch('/api/info').then((r) => r.json());
+const root = info.root;
+// Lets the page tell whether this script is running.
+window.stationsStarted = true;
 
 const host = `ws://${window.location.hostname}:8080`;
 const client = mqtt.connect(host, {
@@ -27,7 +30,12 @@ client.on('offline', () => {
     document.getElementById('connection').className = 'badge text-bg-danger';
 });
 
-client.on('error', (err) => console.log('MQTT error:', err));
+client.on('error', (err) => {
+    console.log('MQTT error:', err);
+    const badge = document.getElementById('connection');
+    badge.textContent = 'broker error';
+    badge.className = 'badge text-bg-danger';
+});
 
 client.on('message', (topic, message) => {
     // <root>/<station>/<rest...>

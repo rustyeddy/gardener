@@ -20,6 +20,19 @@
     </div>
   </body>
   <script src="js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>
-  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
-  <script src="/js/stations.js"></script>
+  <script src="/js/mqtt.min.js"></script>
+  <!-- A module: stations.js uses top-level await, which a classic script
+       rejects, leaving the page on "connecting". -->
+  <script type="module" src="/js/stations.js"></script>
+  <script>
+    // If the dashboard script did not start, say so instead of
+    // showing "connecting" forever.
+    setTimeout(() => {
+      if (!window.stationsStarted) {
+        const badge = document.getElementById('connection');
+        badge.textContent = 'page script did not load';
+        badge.className = 'badge text-bg-danger';
+      }
+    }, 5000);
+  </script>
 </html>
