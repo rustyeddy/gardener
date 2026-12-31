@@ -29,6 +29,10 @@ func mockConfig(t *testing.T) {
 		MinPumpOn:    0,
 		MinPumpOff:   0,
 		MaxPumpOn:    0,
+
+		SoilInitial: 25,
+		SoilDryRate: 0.5,
+		SoilWetRate: 1,
 	}
 }
 
@@ -50,19 +54,33 @@ func TestGardenerRunsAndCyclesPumpWithoutBroker(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- g.registry.Run(ctx) }()
 
-	// The mock soil dries from 25% towards 10% and then jumps to 70%, so
-	// the pump must come on and go off again with no pump delays set.
-	var sawOn, sawOffAfterOn bool
+	// The mock soil is a closed loop: it dries while the pump is off and
+	// wets while it is on. Starting at 25% it must dry to the 20% mark,
+	// the pump must come on, wet it to the 60% mark, and go off again.
+	var whenStarted, whenStopped irrigation.Status
 	require.Eventually(t, func() bool {
 		st, ok := irrigationStatus(t, g.registry)
 		if !ok {
 			return false
 		}
-		sawOn = sawOn || st.PumpOn
-		sawOffAfterOn = sawOn && !st.PumpOn
-		return sawOffAfterOn
+		if st.PumpOn && !whenStarted.PumpOn {
+			whenStarted = st
+		}
+		if whenStarted.PumpOn && !st.PumpOn {
+			whenStopped = st
+			return true
+		}
+		return false
 	}, 4*time.Second, 5*time.Millisecond, "pump did not complete a dry/wet cycle")
-	assert.True(t, sawOn)
+
+	// The pump starts at the dry mark and stops at the wet mark: the
+	// soil, not a script, decides.
+	assert.LessOrEqual(t, whenStarted.Moisture, 20.0)
+	assert.GreaterOrEqual(t, whenStopped.Moisture, 60.0)
+
+	// Each station publishes under its own name.
+	assert.Equal(t, "gardener/gardener-test/devices/soil/state", g.registry.Topics.State("soil"))
+	assert.Equal(t, "gardener/gardener-test/status", g.registry.Topics.StationStatus())
 
 	// Every wired device publishes its state.
 	soil, ok := messenger.StateAs[float64](g.registry, "soil")

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"path"
 	"sync"
 	"time"
 
@@ -28,11 +29,19 @@ var pinmap = map[string]int{
 	"pump": 5,
 }
 
-// topicPrefix is the root of every MQTT topic gardener publishes under,
-// e.g. gardener/devices/soil/state.
-const topicPrefix = "gardener"
+// topicRoot is the first level of every topic gardener publishes.
+const topicRoot = "gardener"
+
+// topicPrefix returns the root of every MQTT topic this station publishes
+// under: gardener/<station name>, so several stations can share a broker
+// without publishing over each other.
+func topicPrefix() string {
+	return path.Join(topicRoot, config.StationName)
+}
 
 type Gardener struct {
+	// mockSoil is the closed-loop soil model used in mock mode.
+	mockSoil  soilSim
 	soil      devices.Source[float64]
 	env       devices.Source[bme280dev.Env]
 	pump      *relay.Relay
@@ -55,6 +64,11 @@ type Gardener struct {
 func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
 	if g.sampleInterval <= 0 {
 		g.sampleInterval = 10 * time.Second
+	}
+	g.mockSoil = soilSim{
+		DryRate: config.SoilDryRate,
+		WetRate: config.SoilWetRate,
+		Jitter:  config.SoilJitter,
 	}
 	if err := g.buildDevices(); err != nil {
 		return err
@@ -91,14 +105,13 @@ func (g *Gardener) buildDevices() error {
 		g.soil = mock.NewSensor(mock.SensorConfig[float64]{
 			Name:        "soil",
 			Interval:    g.sampleInterval,
-			Initial:     25.0,
+			Initial:     config.SoilInitial,
 			EmitInitial: true,
+			// The mock soil is a closed loop: it dries while the pump is
+			// off and wets while it is on, using the pump state the
+			// registry has cached.
 			Next: func(v float64) float64 {
-				v -= 0.5
-				if v < 10 {
-					return 70.0
-				}
-				return v
+				return g.mockSoil.step(v, g.pumpIsOn())
 			},
 		})
 		g.env = mock.NewSensor(mock.SensorConfig[bme280dev.Env]{
@@ -166,7 +179,7 @@ func (g *Gardener) buildDevices() error {
 // wire registers every device with a fresh registry over mqtt and wires
 // each one to its MQTT topics. The wiring goroutines stop with ctx.
 func (g *Gardener) wire(ctx context.Context, mqtt messenger.MQTT) *messenger.Registry {
-	reg := messenger.NewRegistry(mqtt, messenger.TopicScheme{Prefix: topicPrefix})
+	reg := messenger.NewRegistry(mqtt, messenger.TopicScheme{Prefix: topicPrefix()})
 	reg.CommandTimeout = 2 * time.Second
 
 	// The controller reads the soil and pump state the registry caches,
@@ -246,6 +259,16 @@ func (g *Gardener) watchButtons(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// pumpIsOn reports the pump state the registry has cached. Before the
+// registry exists, or before the pump has reported, the pump is off.
+func (g *Gardener) pumpIsOn() bool {
+	if g.registry == nil {
+		return false
+	}
+	on, _ := messenger.StateAs[bool](g.registry, "pump")
+	return on
 }
 
 func (g *Gardener) commandPump(ctx context.Context, on bool) {
