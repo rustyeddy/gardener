@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -17,7 +16,10 @@ import (
 	"github.com/rustyeddy/devices/drivers"
 	"github.com/rustyeddy/devices/mock"
 	"github.com/rustyeddy/otto/messenger"
+	"github.com/rustyeddy/otto/messenger/codec"
 	mqttclient "github.com/rustyeddy/otto/messenger/mqtt"
+
+	"github.com/rustyeddy/gardener/internal/irrigation"
 )
 
 var pinmap = map[string]int{
@@ -25,6 +27,10 @@ var pinmap = map[string]int{
 	"off":  27,
 	"pump": 5,
 }
+
+// topicPrefix is the root of every MQTT topic gardener publishes under,
+// e.g. gardener/devices/soil/state.
+const topicPrefix = "gardener"
 
 type Gardener struct {
 	soil      devices.Source[float64]
@@ -34,29 +40,57 @@ type Gardener struct {
 	buttonOff *button.Button
 	display   *display.OLED
 
-	mqttClient *mqttclient.Paho
-	registry   *messenger.Registry
-	topics     messenger.TopicScheme
+	// ctrl decides when the pump runs. It is a device too: the registry
+	// publishes its status and starts it with everything else.
+	ctrl *irrigation.Controller
 
-	ctrl *Controller
+	registry *messenger.Registry
+
+	// sampleInterval is how often the mock sensors read.
+	sampleInterval time.Duration
 }
 
-// Init creates all devices and wires MQTT subscriptions.
-// Pass a non-nil mqttPaho to enable MQTT; pass nil to run in local-only mode.
+// Init creates the devices and wires them to MQTT. Pass a Paho client to
+// use a broker, or nil to run locally without one.
 func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
-	g.topics = messenger.TopicScheme{Prefix: "gardener"}
-	g.ctrl = &Controller{
-		dry: config.DryThreshold,
-		wet: config.WetThreshold,
+	if g.sampleInterval <= 0 {
+		g.sampleInterval = 10 * time.Second
+	}
+	if err := g.buildDevices(); err != nil {
+		return err
+	}
+	if config.DryThreshold >= config.WetThreshold {
+		return fmt.Errorf("dry threshold %v must be below wet threshold %v", config.DryThreshold, config.WetThreshold)
 	}
 
+	if mqttPaho == nil {
+		g.registry = g.wire(ctx, newLocalBus())
+		return nil
+	}
+
+	// A last-will is only sent with the MQTT connect, so it is registered
+	// before connecting.
+	g.registry = g.wire(ctx, mqttPaho)
+	g.registry.SetWill()
+	mqttPaho.SetOnConnect(func() { g.registry.ResubscribeAll(ctx) })
+
+	if err := mqttPaho.Connect(ctx); err != nil {
+		slog.Warn("MQTT connect failed; running without a broker", "error", err)
+		g.registry = g.wire(ctx, newLocalBus())
+		return nil
+	}
+	g.registry.ResubscribeAll(ctx)
+	return nil
+}
+
+func (g *Gardener) buildDevices() error {
 	gpioFactory := newGPIOFactory(config.Mock)
 	oledFactory := newOLEDFactory(config.Mock)
 
 	if config.Mock {
 		g.soil = mock.NewSensor(mock.SensorConfig[float64]{
 			Name:        "soil",
-			Interval:    10 * time.Second,
+			Interval:    g.sampleInterval,
 			Initial:     25.0,
 			EmitInitial: true,
 			Next: func(v float64) float64 {
@@ -69,7 +103,7 @@ func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
 		})
 		g.env = mock.NewSensor(mock.SensorConfig[bme280dev.Env]{
 			Name:        "env",
-			Interval:    10 * time.Second,
+			Interval:    g.sampleInterval,
 			Initial:     bme280dev.Env{Temperature: 22.0, Humidity: 55.0, Pressure: 101325.0},
 			EmitInitial: true,
 		})
@@ -80,14 +114,14 @@ func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
 			Bus:         "/dev/i2c-1",
 			Addr:        0x48,
 			Channel:     0,
-			Interval:    10 * time.Second,
+			Interval:    g.sampleInterval,
 			EmitInitial: true,
 		})
 		g.env = bme280dev.New(bme280dev.Config{
 			Name:        "env",
 			Bus:         "/dev/i2c-1",
 			Addr:        0x76,
-			Interval:    10 * time.Second,
+			Interval:    g.sampleInterval,
 			EmitInitial: true,
 		})
 	}
@@ -97,22 +131,25 @@ func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
 		Factory: gpioFactory,
 		Chip:    "gpiochip0",
 		Offset:  pinmap["pump"],
+		Initial: false,
 	})
 	g.buttonOn = button.NewButton(button.ButtonConfig{
-		Name:    "on",
-		Factory: gpioFactory,
-		Chip:    "gpiochip0",
-		Offset:  pinmap["on"],
-		Edge:    drivers.EdgeBoth,
-		Bias:    drivers.BiasPullUp,
+		Name:     "on",
+		Factory:  gpioFactory,
+		Chip:     "gpiochip0",
+		Offset:   pinmap["on"],
+		Edge:     drivers.EdgeBoth,
+		Bias:     drivers.BiasPullUp,
+		Debounce: 50 * time.Millisecond,
 	})
 	g.buttonOff = button.NewButton(button.ButtonConfig{
-		Name:    "off",
-		Factory: gpioFactory,
-		Chip:    "gpiochip0",
-		Offset:  pinmap["off"],
-		Edge:    drivers.EdgeBoth,
-		Bias:    drivers.BiasPullUp,
+		Name:     "off",
+		Factory:  gpioFactory,
+		Chip:     "gpiochip0",
+		Offset:   pinmap["off"],
+		Edge:     drivers.EdgeBoth,
+		Bias:     drivers.BiasPullUp,
+		Debounce: 50 * time.Millisecond,
 	})
 	g.display = display.NewOLED(display.OLEDConfig{
 		Name:    "display",
@@ -123,117 +160,69 @@ func (g *Gardener) Init(ctx context.Context, mqttPaho *mqttclient.Paho) error {
 		Height:  64,
 	})
 
-	if mqttPaho != nil {
-		g.mqttClient = mqttPaho
-		g.registry = messenger.NewRegistry(mqttPaho, g.topics)
-
-		// Subscribe to pump set commands from MQTT.
-		pumpSetTopic := g.topics.Set("pump")
-		g.registry.WantSub(pumpSetTopic, 1, func(m messenger.Message) {
-			var on bool
-			if err := json.Unmarshal(m.Payload, &on); err != nil {
-				slog.Error("pump command parse failed", "payload", string(m.Payload), "error", err)
-				return
-			}
-			select {
-			case g.pump.In() <- on:
-			default:
-				slog.Warn("pump command dropped; buffer full")
-			}
-		})
-
-		// ResubscribeAll is called automatically by SetOnConnect on every connect/reconnect.
-		mqttPaho.SetOnConnect(func() {
-			g.registry.ResubscribeAll(ctx)
-		})
-
-		if err := mqttPaho.Connect(ctx); err != nil {
-			slog.Warn("MQTT connect failed; running without broker", "error", err)
-			g.registry = nil
-			g.mqttClient = nil
-		}
-	}
-
 	return nil
 }
 
-// Run starts all device goroutines and blocks until ctx is cancelled.
+// wire registers every device with a fresh registry over mqtt and wires
+// each one to its MQTT topics. The wiring goroutines stop with ctx.
+func (g *Gardener) wire(ctx context.Context, mqtt messenger.MQTT) *messenger.Registry {
+	reg := messenger.NewRegistry(mqtt, messenger.TopicScheme{Prefix: topicPrefix})
+	reg.CommandTimeout = 2 * time.Second
+
+	// The controller reads the soil and pump state the registry caches,
+	// so it is created once the registry exists.
+	ctrl, err := irrigation.New(irrigation.Config{
+		LowMark:     config.DryThreshold,
+		HighMark:    config.WetThreshold,
+		SourceName:  g.soil.Name(),
+		SampleEvery: g.sampleInterval,
+		MinOnTime:   config.MinPumpOn,
+		MinOffTime:  config.MinPumpOff,
+		MaxOnTime:   config.MaxPumpOn,
+		WindowSize:  config.SoilWindow,
+	}, reg, g.pump)
+	if err != nil {
+		// Validated in buildDevices; a failure here is a programming error.
+		slog.Error("irrigation controller setup failed", "error", err)
+		return nil
+	}
+	g.ctrl = ctrl
+	g.ctrl.AddObserver(displayObserver{display: g.display})
+
+	for _, d := range []devices.Device{g.soil, g.env, g.pump, g.buttonOn, g.buttonOff, g.display, g.ctrl} {
+		reg.Add(d)
+	}
+
+	// Soil and environment publish their readings; the pump also accepts
+	// commands on its set topic; the controller publishes its status.
+	messenger.WireSource(ctx, reg, g.soil, codec.JSON[float64]{})
+	messenger.WireSource(ctx, reg, g.env, codec.JSON[bme280dev.Env]{})
+	messenger.WireDuplex(ctx, reg, g.pump, codec.JSON[bool]{})
+	messenger.WireSource(ctx, reg, g.buttonOn, codec.JSON[bool]{})
+	messenger.WireSource(ctx, reg, g.buttonOff, codec.JSON[bool]{})
+	messenger.WireSource(ctx, reg, g.ctrl, codec.JSON[irrigation.Status]{})
+	return reg
+}
+
+// Run serves the web UI, starts every device through the registry and
+// blocks until ctx is cancelled or a device fails.
 func (g *Gardener) Run(ctx context.Context) error {
 	g.InitApp()
 
 	var wg sync.WaitGroup
-
-	devList := []devices.Device{g.soil, g.env, g.pump, g.buttonOn, g.buttonOff, g.display}
-	for _, d := range devList {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if err := d.Run(ctx); err != nil {
-				slog.Error("device stopped", "device", d.Name(), "error", err)
-			}
-		}()
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		g.drainSoil(ctx)
-	}()
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		g.drainEnv(ctx)
-	}()
-
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		g.watchButtons(ctx)
 	}()
 
+	err := g.registry.Run(ctx)
 	wg.Wait()
-	return nil
+	return err
 }
 
-func (g *Gardener) drainSoil(ctx context.Context) {
-	for {
-		select {
-		case v, ok := <-g.soil.Out():
-			if !ok {
-				return
-			}
-			slog.Info("soil moisture", "value", fmt.Sprintf("%.2f%%", v))
-			g.publish(ctx, g.topics.State("soil"), v)
-			g.updateDisplay(fmt.Sprintf("soil: %.1f%%", v))
-			g.ctrl.handle(ctx, v, g.pump)
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-func (g *Gardener) drainEnv(ctx context.Context) {
-	for {
-		select {
-		case v, ok := <-g.env.Out():
-			if !ok {
-				return
-			}
-			slog.Info("env reading",
-				"temperature", fmt.Sprintf("%.1f°C", v.Temperature),
-				"humidity", fmt.Sprintf("%.1f%%", v.Humidity),
-				"pressure", fmt.Sprintf("%.0fPa", v.Pressure),
-			)
-			g.publish(ctx, g.topics.State("env"), v)
-		case <-ctx.Done():
-			return
-		}
-	}
-}
-
-// watchButtons forwards physical button presses to the pump.
-// With BiasPullUp: line LOW (false) means button pressed.
+// watchButtons forwards physical button presses to the pump. With a
+// pull-up the line reads low (false) while the button is pressed.
 func (g *Gardener) watchButtons(ctx context.Context) {
 	for {
 		select {
@@ -243,10 +232,7 @@ func (g *Gardener) watchButtons(ctx context.Context) {
 			}
 			if !state {
 				slog.Info("on button pressed; starting pump")
-				select {
-				case g.pump.In() <- true:
-				default:
-				}
+				g.commandPump(ctx, true)
 			}
 		case state, ok := <-g.buttonOff.Out():
 			if !ok {
@@ -254,10 +240,7 @@ func (g *Gardener) watchButtons(ctx context.Context) {
 			}
 			if !state {
 				slog.Info("off button pressed; stopping pump")
-				select {
-				case g.pump.In() <- false:
-				default:
-				}
+				g.commandPump(ctx, false)
 			}
 		case <-ctx.Done():
 			return
@@ -265,35 +248,50 @@ func (g *Gardener) watchButtons(ctx context.Context) {
 	}
 }
 
-func (g *Gardener) publish(ctx context.Context, topic string, v any) {
-	if g.mqttClient == nil {
-		return
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		slog.Error("marshal failed", "topic", topic, "error", err)
-		return
-	}
-	if err := g.mqttClient.Publish(ctx, topic, b, false, 0); err != nil {
-		slog.Error("mqtt publish failed", "topic", topic, "error", err)
+func (g *Gardener) commandPump(ctx context.Context, on bool) {
+	select {
+	case g.pump.In() <- on:
+	case <-ctx.Done():
 	}
 }
 
-func (g *Gardener) updateDisplay(text string) {
-	if g.display == nil {
+// displayObserver shows the soil moisture and pump state on the OLED.
+type displayObserver struct {
+	display *display.OLED
+}
+
+func (d displayObserver) OnSample(_ context.Context, st irrigation.Status) {
+	pump := "off"
+	if st.PumpOn {
+		pump = "on"
+	}
+	d.show(fmt.Sprintf("soil: %.1f%%", st.Moisture), "pump: "+pump)
+}
+
+func (d displayObserver) OnPumpChange(ctx context.Context, st irrigation.Status) {
+	d.OnSample(ctx, st)
+}
+
+// show clears the display and writes up to two lines. Commands are
+// best-effort: the display's command channel is small and the controller
+// must not wait on it.
+func (d displayObserver) show(lines ...string) {
+	if d.display == nil {
 		return
 	}
-	// Best-effort; non-blocking.
-	select {
-	case g.display.In() <- display.OLEDCommand{Type: display.CmdClear}:
-	default:
+	in := d.display.In()
+	draw := func(cmd display.OLEDCommand) {
+		select {
+		case in <- cmd:
+		default:
+		}
 	}
-	select {
-	case g.display.In() <- display.OLEDCommand{Type: display.CmdText, X: 0, Y: 20, Text: text}:
-	default:
+	draw(display.OLEDCommand{Type: display.CmdClear})
+	for i, text := range lines {
+		if i > 1 {
+			break
+		}
+		draw(display.OLEDCommand{Type: display.CmdText, X: 0, Y: 10 + 20*i, Text: text})
 	}
-	select {
-	case g.display.In() <- display.OLEDCommand{Type: display.CmdFlush}:
-	default:
-	}
+	draw(display.OLEDCommand{Type: display.CmdFlush})
 }

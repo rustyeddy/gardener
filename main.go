@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/rustyeddy/otto/logging"
 	mqttclient "github.com/rustyeddy/otto/messenger/mqtt"
@@ -19,9 +20,15 @@ type Config struct {
 	Mock         bool
 	DryThreshold float64
 	WetThreshold float64
-	Log          logging.Config
-	Broker       string
-	Username     string
+
+	// Pump protection and reading smoothing, see internal/irrigation.
+	MinPumpOn  time.Duration
+	MinPumpOff time.Duration
+	MaxPumpOn  time.Duration
+	SoilWindow int
+	Log        logging.Config
+	Broker     string
+	Username   string
 }
 
 var config Config
@@ -33,6 +40,10 @@ func init() {
 	flag.StringVar(&config.StationName, "station-name", "gardener", "station name")
 	flag.Float64Var(&config.DryThreshold, "dry-threshold", 20.0, "soil moisture dry threshold (%)")
 	flag.Float64Var(&config.WetThreshold, "wet-threshold", 60.0, "soil moisture wet threshold (%)")
+	flag.DurationVar(&config.MinPumpOn, "min-pump-on", 10*time.Second, "shortest time the pump runs once started")
+	flag.DurationVar(&config.MinPumpOff, "min-pump-off", 10*time.Second, "shortest time the pump stays off once stopped")
+	flag.DurationVar(&config.MaxPumpOn, "max-pump-on", 10*time.Minute, "safety cutoff for continuous pumping (0 disables)")
+	flag.IntVar(&config.SoilWindow, "soil-window", 3, "soil readings averaged before a decision (1 disables smoothing)")
 	flag.StringVar(&config.Log.Level, "log-level", "info", "log level: debug, info, warn, error")
 	flag.StringVar(&config.Log.Output, "log-output", "file", "log output: stdout, stderr, file")
 	flag.StringVar(&config.Log.Format, "log-format", "text", "log format: text, json")
