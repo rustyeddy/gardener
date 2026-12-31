@@ -29,13 +29,32 @@ Garden Station is an automated watering system IoT project built with the Otto f
 ### Development Mode (No Hardware Required)
 ```bash
 # Fully mocked hardware, no broker needed
-go run . -mock
+go run . -mock -mqtt-broker none
 
 # Web interface: http://localhost:8011
 ```
 
-In mock mode the soil sensor dries from 25% down to 10% and then jumps
-back to 70%, so the pump can be seen cycling without any hardware.
+In mock mode the soil is simulated as a closed loop: moisture falls while
+the pump is off and rises while it is on. Starting at 25% it dries to the
+20% mark, the pump starts, it wets to the 60% mark and the pump stops, and
+the cycle repeats.
+
+### Four Simulated Stations
+
+With an MQTT broker running on the machine:
+
+```bash
+make simulate            # starts four stations against 127.0.0.1
+make simulate-stop
+```
+
+This runs four `garden-station` processes, each as it would run on its
+own Raspberry Pi, with web pages on ports 8011 to 8014. The stations are
+named `bed-1` to `bed-4` and start with different moisture and drying
+rates, so they do not cycle together.
+
+The dashboard at <http://localhost:8011/stations.html> shows every
+station's status, soil moisture and pump, and can switch any pump.
 
 ### Hardware Deployment
 ```bash
@@ -48,7 +67,17 @@ back to 70%, so the pump can be seen cycling without any hardware.
 
 ## Command Line Options
 - `-mock`: Use virtual GPIO and mock sensors (default false)
-- `-mqtt-broker host`: Broker hostname; port 1883 is assumed (default `otto`)
+- `-mqtt-broker host`: Broker hostname; port 1883 is assumed. `none` runs
+  without a broker. In mock mode use `none` or your local broker
+  (default `otto`)
+- `-station-name name`: This station's name, which becomes part of its
+  MQTT topics (default `gardener`)
+- `-http-addr addr`: Where the station's web pages are served (default `:8011`)
+- `-speed n`: Run sampling and the pump timers n times faster (default 1)
+- `-soil-initial`, `-soil-dry-rate`, `-soil-wet-rate`, `-soil-jitter`:
+  Mock soil model: starting moisture, moisture lost per sample while the
+  pump is off, gained per sample while it is on, and random noise (defaults
+  25, 0.5, 1 and 0.2)
 - `-dry-threshold`, `-wet-threshold`: Soil moisture (%) at which the pump
   starts and stops (default 20 and 60)
 - `-min-pump-on`, `-min-pump-off`: Shortest time the pump runs once
@@ -78,17 +107,21 @@ pump reports, so its safety cutoff also covers a pump started elsewhere.
 
 ## MQTT Topics
 
-All topics are under `gardener`; state values are retained.
+All topics are under `gardener/<station name>`, so any number of stations can
+share one broker; state values are retained.
 
 | Topic | Payload |
 |---|---|
-| `gardener/status` | `online` / `offline` for the whole station |
-| `gardener/devices/soil/state` | Soil moisture, a JSON number |
-| `gardener/devices/env/state` | `{"temperature": …, "humidity": …, "pressure": …}` |
-| `gardener/devices/pump/state` | `true` / `false` |
-| `gardener/devices/pump/set` | Publish `true` / `false` to switch the pump |
-| `gardener/devices/on/state`, `…/off/state` | Physical button state |
-| `gardener/devices/irrigation/state` | The controller's status (see below) |
+| `gardener/<station>/status` | `online` / `offline` for the station |
+| `gardener/<station>/devices/soil/state` | Soil moisture, a JSON number |
+| `gardener/<station>/devices/env/state` | `{"temperature": …, "humidity": …, "pressure": …}` |
+| `gardener/<station>/devices/pump/state` | `true` / `false` |
+| `gardener/<station>/devices/pump/set` | Publish `true` / `false` to switch the pump |
+| `gardener/<station>/devices/on/state`, `…/off/state` | Physical button state |
+| `gardener/<station>/devices/irrigation/state` | The controller's status (see below) |
+
+The dashboard subscribes with wildcards, for example
+`gardener/+/devices/soil/state`.
 
 The controller's status is published after every sample:
 

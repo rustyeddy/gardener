@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Garden Stations</title>
+    <link href="/css/bootstrap.min.css" rel="stylesheet">
+  </head>
+  <body class="bg-light">
+    <div class="container-fluid">
+      <div class="d-flex align-items-center justify-content-between m-4">
+        <h1>Garden Stations</h1>
+        <span id="connection" class="badge text-bg-secondary">connecting</span>
+      </div>
+      <p class="px-4 text-body-secondary">
+        Stations appear as they publish to the broker. Each one is a separate
+        process that reports its soil, pump and controller state over MQTT.
+      </p>
+      <div id="stations" class="row row-cols-auto g-4 px-4"></div>
+    </div>
+  </body>
+  <script src="js/bootstrap.bundle.min.js" crossorigin="anonymous"></script>
+  <script src="https://unpkg.com/mqtt/dist/mqtt.min.js"></script>
+  <script src="/js/stations.js"></script>
+</html>

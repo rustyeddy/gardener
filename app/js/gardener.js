@@ -1,8 +1,14 @@
+// The station page subscribes to this station's topics. It learns them
+// from the server, which puts the station's name in the prefix.
+async function topicPrefix() {
+    const info = await fetch('/api/info').then((r) => r.json());
+    return info.prefix;
+}
+
 const clientId = 'mqttjs_' + Math.random().toString(16).substr(2, 8);
 
-// Derive the broker WebSocket address from the page host so this works on any device.
+// The broker's WebSocket listener; the browser cannot open raw MQTT.
 const host = `ws://${window.location.hostname}:8080`;
-console.log('MQTT broker:', host);
 
 const options = {
     keepalive: 60,
@@ -12,15 +18,7 @@ const options = {
     clean: true,
     reconnectPeriod: 1000,
     connectTimeout: 30 * 1000,
-    will: {
-        topic: 'WillMsg',
-        payload: 'Connection Closed abnormally..!',
-        qos: 0,
-        retain: false
-    },
 }
-
-console.log('Connecting mqtt client');
 
 const client = mqtt.connect(host, options);
 client.on('error', (err) => {
@@ -32,56 +30,44 @@ client.on('reconnect', () => {
     console.log('Reconnecting...');
 })
 
-client.on('connect', () => {
-    console.log(`Client connected: ${clientId}`);
-    client.subscribe('gardener/devices/env/state', (err) => {
-        if (err) { console.log("subscribe error: ", err); }
-    });
-    client.subscribe('gardener/devices/soil/state', (err) => {
-        if (err) { console.log("subscribe error: ", err); }
-    });
-    client.subscribe('gardener/devices/pump/state', (err) => {
-        if (err) { console.log("subscribe error: ", err); }
-    });
+client.on('connect', async () => {
+    const prefix = await topicPrefix();
+    for (const device of ['env', 'soil', 'pump']) {
+        client.subscribe(`${prefix}/devices/${device}/state`, (err) => {
+            if (err) { console.log("subscribe error: ", err); }
+        });
+    }
 })
 
 client.on('message', (topic, message) => {
     console.log(topic, " => ", message.toString());
 
-    const lastPart = topic.split('/').pop();
+    const deviceName = topic.split('/')[2];
 
-    switch (lastPart) {
-    case "state": {
-        const deviceName = topic.split('/')[2];
-        switch (deviceName) {
-        case "env": {
-            const msg = JSON.parse(message);
-            document.getElementById("temperature").innerHTML = msg.temperature;
-            document.getElementById("pressure").innerHTML = msg.pressure;
-            document.getElementById("humidity").innerHTML = msg.humidity;
-            break;
-        }
-        case "soil":
-            document.getElementById("soil").innerHTML = message.toString();
-            break;
-        case "pump":
-            document.getElementById("pump").innerHTML = message.toString();
-            break;
-        }
+    switch (deviceName) {
+    case "env": {
+        const msg = JSON.parse(message);
+        document.getElementById("temperature").innerHTML = msg.temperature;
+        document.getElementById("pressure").innerHTML = msg.pressure;
+        document.getElementById("humidity").innerHTML = msg.humidity;
         break;
     }
+    case "soil":
+        document.getElementById("soil").innerHTML = Number(message).toFixed(1);
+        break;
+    case "pump":
+        document.getElementById("pump").innerHTML = message.toString() === 'true' ? 'on' : 'off';
+        break;
     }
 });
 
-function On() {
-    console.log("on")
-    client.publish('gardener/devices/pump/set', JSON.stringify(true), { qos: 0, retain: false })
+async function setPump(on) {
+    const prefix = await topicPrefix();
+    client.publish(`${prefix}/devices/pump/set`, JSON.stringify(on), { qos: 0, retain: false })
 }
 
-function Off() {
-    console.log("off")
-    client.publish('gardener/devices/pump/set', JSON.stringify(false), { qos: 0, retain: false })
-}
+function On() { setPump(true) }
+function Off() { setPump(false) }
 
 document.getElementById("on").addEventListener('click', On);
 document.getElementById("off").addEventListener('click', Off);

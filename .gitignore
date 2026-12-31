@@ -31,3 +31,4 @@ __debug*
 __test*
 *.log
 gardener
+tmp/
