@@ -54,7 +54,11 @@ named `bed-1` to `bed-4` and start with different moisture and drying
 rates, so they do not cycle together.
 
 The dashboard at <http://localhost:8011/stations.html> shows every
-station's status, soil moisture and pump, and can switch any pump.
+station's status, soil moisture and pump, and can switch any pump. Each
+station's card also charts its soil moisture for the last three minutes,
+with the pump's running periods shaded and the dry and wet marks drawn as
+dashed lines. The history is kept by the page itself, so it starts when
+the page loads.
 
 ### Hardware Deployment
 ```bash
