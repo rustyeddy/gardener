@@ -29,6 +29,14 @@ Garden Station is an automated watering system IoT project built with the Otto f
 ### Development Mode (No Hardware Required)
 ```bash
 # Fully mocked hardware, no broker needed
+
+# go.mod uses otto and devices from sibling directories (replace => ../otto
+# and => ../devices), so clone them next to this repository
+git clone https://github.com/rustyeddy/otto.git
+git clone https://github.com/rustyeddy/devices.git
+git clone https://github.com/rustyeddy/gardener.git
+
+cd gardener
 go run . -mock -mqtt-broker none
 
 # Web interface: http://localhost:8011
