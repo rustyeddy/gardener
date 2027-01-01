@@ -50,17 +50,33 @@ jobs:
     name: Build ${{ matrix.build.name }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: gardener
+
+      # go.mod replaces otto and devices with ../otto and ../devices, the
+      # layout used for local development, so they are checked out beside
+      # the repository (otto needs ../devices as well).
+      - uses: actions/checkout@v4
+        with:
+          repository: rustyeddy/otto
+          path: otto
+      - uses: actions/checkout@v4
+        with:
+          repository: rustyeddy/devices
+          path: devices
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version-file: gardener/go.mod
           cache: true
 
       - name: Prepare dist directory
         run: mkdir -p dist
+        working-directory: gardener
 
       - name: Build binary
+        working-directory: gardener
         env:
           GOOS: ${{ matrix.build.goos }}
           GOARCH: ${{ matrix.build.goarch }}
@@ -72,16 +88,17 @@ jobs:
           if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
           OUT="dist/${BIN_NAME}-${{ matrix.build.name }}${EXT}"
           echo "Building $OUT (GOOS=$GOOS GOARCH=$GOARCH GOARM=$GOARM)"
-          go build -trimpath -ldflags "-s -w" -o "$OUT" ./...
+          go build -trimpath -ldflags "-s -w" -o "$OUT" .
           ls -l "$OUT"
 
       - name: Run tests (single variant)
         if: matrix.build.name == 'linux-amd64'
+        working-directory: gardener
         run: go test -v ./...
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: garden-station-${{ matrix.build.name }}
-          path: dist/*${{ matrix.build.name }}*
+          path: gardener/dist/*${{ matrix.build.name }}*
           if-no-files-found: error
